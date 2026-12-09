@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "terminal": {
+      "command": "python",
+      "args": ["c:\\Users\\jeeva\\Desktop\\local model\\mcp_terminal_server.py"]
+    }
+  }
+}

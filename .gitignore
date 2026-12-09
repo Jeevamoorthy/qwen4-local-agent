@@ -1,0 +1,18 @@
+# Large model weights & binaries
+*.gguf
+bin/
+
+# Runtime logs & workspace state
+logs/
+Qwen4_Workspace/
+*.log
+*.csv
+*.db
+*.db-wal
+*.db-shm
+
+# Python / OS artifacts
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
