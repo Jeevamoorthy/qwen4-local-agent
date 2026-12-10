@@ -1,0 +1,442 @@
+//! Localhost proxy in front of llama-server: persistence, tool spill, compaction, UI addon, HTTP MCP.
+use crate::tools::{self, ws};
+use axum::{body::{Body, Bytes}, extract::{DefaultBodyLimit, Query, Request, State}, http::{header, HeaderMap, Method, StatusCode, Uri},
+    middleware::{self, Next}, response::{IntoResponse, Response}, routing::{get, post}, Json, Router};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{collections::HashMap, sync::{Arc, LazyLock, Mutex}, time::{SystemTime, UNIX_EPOCH}};
+
+const ADDON: &str = include_str!("addon.html");
+const SPILL_AT: usize = 6000;
+const RESERVE_GEN: usize = 4096;
+const OPEN: &str = "<work_in_progress_summary>";
+const CLOSE: &str = "</work_in_progress_summary>";
+const PLUGIN_RULE: &str = "[STRICT_PLUGIN_RULE]\nWhen the user gives a GitHub/Git URL to install or set up a plugin:\n\
+1. NEVER manually curl, fetch release JSONs, or read full READMEs across multiple turns.\n\
+2. Immediately call `install_plugin` (`{\"url\": \"<git_url>\", \"install_deps\": true}`) in ONE step.\n\
+3. Only after installation, report the installed path/binary and any MCP config needed, then stop.";
+
+struct App { db: Mutex<Connection>, http: reqwest::Client, upstream: String }
+type S = State<Arc<App>>;
+
+fn now() -> f64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64() }
+fn hex(b: &[u8]) -> String { b.iter().take(16).map(|x| format!("{x:02x}")).collect() }
+fn role(m: &Value) -> &str { m["role"].as_str().unwrap_or("") }
+/// Text of a message; image parts are skipped so base64 never reaches counts or summaries.
+fn text(m: &Value) -> String {
+    match &m["content"] {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    }
+}
+fn redact(s: &str) -> String {
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+        r#"(?i)(api[_-]?key|token|secret|password)\s*[:=]\s*['"]?[A-Za-z0-9_\-.]{12,}['"]?"#).unwrap());
+    RE.replace_all(s, "$1=[REDACTED]").into_owned()
+}
+
+/// Expand /plugin commands in EVERY user turn, so history stays byte-identical and the KV cache keeps hitting.
+fn prepare(msgs: &mut Vec<Value>) {
+    for m in msgs.iter_mut().filter(|m| role(m) == "user") {
+        let Some(rest) = m["content"].as_str().and_then(|s| s.trim().strip_prefix('/')) else { continue };
+        let (cmd, task) = rest.split_once(' ').unwrap_or((rest, ""));
+        if let Some(e) = tools::find_plugin(cmd) { m["content"] = tools::plugin_prompt(&e, task.trim()).into(); }
+    }
+    if msgs.iter().any(|m| role(m) == "system" && text(m).contains("[STRICT_PLUGIN_RULE]")) { return; }
+    match msgs.first_mut() {
+        Some(m) if role(m) == "system" && m["content"].is_string() =>
+            m["content"] = format!("{}\n\n{PLUGIN_RULE}", text(m).trim_end()).into(),
+        _ => msgs.insert(0, json!({"role": "system", "content": PLUGIN_RULE})),
+    }
+}
+
+/// Deterministic truncation of large tool results; the full text goes to disk.
+fn spill(msgs: &mut [Value]) {
+    for m in msgs.iter_mut().filter(|m| role(m) == "tool") {
+        let Some(c) = m["content"].as_str() else { continue };
+        let n = c.chars().count();
+        if n <= SPILL_AT || c.contains("; full output saved to ") { continue; }
+        let path = ws().join("tool_outputs").join(format!("tool_{}.txt", hex(&Sha256::digest(c))));
+        if !path.exists() && std::fs::write(&path, c).is_err() { continue; } // never truncate what we failed to save
+        let head: String = c.chars().take(2500).collect();
+        let tail: String = c.chars().skip(n - 1500).collect();
+        m["content"] = format!("{head}\n\n... [TRUNCATED {n} chars; full output saved to {}] ...\n\n{tail}", path.display()).into();
+    }
+}
+
+/// h[i] identifies the conversation prefix ending at message i.
+fn chain(msgs: &[Value]) -> Vec<String> {
+    let mut prev = String::new();
+    msgs.iter().map(|m| {
+        prev = hex(&Sha256::digest(format!("{prev}{m}")));
+        prev.clone()
+    }).collect()
+}
+
+fn persist(app: &App, sid: &str, msgs: &[Value]) -> rusqlite::Result<()> {
+    let non_sys: Vec<Value> = msgs.iter().filter(|m| role(m) != "system").cloned().collect();
+    let mut db = app.db.lock().unwrap();
+    let tx = db.transaction()?;
+    tx.execute("INSERT OR IGNORE INTO sessions (id, created_at, title) VALUES (?1, ?2, 'Session')", params![sid, now()])?;
+    for (m, h) in non_sys.iter().zip(chain(&non_sys)) {
+        if tx.execute("INSERT OR IGNORE INTO seen (session_id, hash) VALUES (?1, ?2)", params![sid, h])? == 1 {
+            tx.execute("INSERT INTO messages (session_id, role, content, tool_calls_json, tool_call_id, created_at) VALUES (?1,?2,?3,?4,?5,?6)",
+                params![sid, role(m), redact(&text(m)), m.get("tool_calls").map(|t| redact(&t.to_string())), m["tool_call_id"].as_str(), now()])?;
+        }
+    }
+    tx.commit()
+}
+
+/// Index where the verbatim tail starts; never separates tool results from their call.
+fn split_at(msgs: &[Value], keep: usize) -> usize {
+    let mut cut = msgs.len().saturating_sub(keep);
+    while cut > 0 && role(&msgs[cut]) == "tool" { cut -= 1; }
+    cut
+}
+
+/// Rebuild: one leading system message (Qwen templates reject a second one) + tail with a user turn.
+fn assemble(sys: &[Value], summary: &str, non_sys: &[Value], cut: usize) -> Vec<Value> {
+    let block = format!("{OPEN}\n{summary}\n{CLOSE}");
+    let mut base = sys.iter().map(text).collect::<Vec<_>>().join("\n\n");
+    if !base.is_empty() { base += "\n\n"; }
+    let mut out = vec![json!({"role": "system", "content": base + &block})];
+    if !non_sys[cut..].iter().any(|m| role(m) == "user") {
+        out.extend(non_sys[..cut].iter().rev().find(|m| role(m) == "user").cloned());
+    }
+    out.extend_from_slice(&non_sys[cut..]);
+    out
+}
+
+async fn upstream(app: &App, path: &str, body: &Value) -> Result<Value, String> {
+    let r = app.http.post(format!("{}{path}", app.upstream)).json(body).send().await.map_err(|e| e.to_string())?;
+    r.error_for_status().map_err(|e| e.to_string())?.json().await.map_err(|e| e.to_string())
+}
+
+/// Context size the server is actually running with (the supervisor may lower it on recovery).
+async fn ctx_size(app: &App) -> usize {
+    if let Some(n) = std::env::var("CTX_SIZE").ok().and_then(|s| s.parse().ok()) { return n; }
+    let props: Option<Value> = match app.http.get(format!("{}/props", app.upstream)).send().await {
+        Ok(r) => r.json().await.ok(), Err(_) => None,
+    };
+    props.and_then(|p| p["default_generation_settings"]["n_ctx"].as_u64()).map_or(131_072, |n| n as usize)
+}
+
+async fn count_tokens(app: &App, msgs: &[Value], tools: &Value) -> usize {
+    let exact = async {
+        let r = upstream(app, "/apply-template", &json!({"messages": msgs, "tools": tools})).await?;
+        let t = upstream(app, "/tokenize", &json!({"content": r["prompt"], "add_special": true})).await?;
+        t["tokens"].as_array().map(Vec::len).ok_or_else(|| "no tokens".to_string())
+    };
+    RESERVE_GEN + exact.await.unwrap_or_else(|_| (msgs.iter().map(|m| text(m).len()).sum::<usize>() + tools.to_string().len()) / 3)
+}
+
+async fn summarize(app: &App, blocks: &[String]) -> Result<String, String> {
+    let prompt = format!("Compress this conversation/work segment into a dense structured summary. \
+        Preserve: decisions, file paths, constraints, completed work, unresolved errors, and pending actions.\n\n{}", blocks.join("\n"));
+    let r = upstream(app, "/v1/chat/completions", &json!({"messages": [{"role": "user", "content": prompt}], "max_tokens": 900,
+        "temperature": 0.1, "reasoning_budget": 0, "chat_template_kwargs": {"enable_thinking": false}})).await?;
+    let s = r["choices"][0]["message"]["content"].as_str().unwrap_or("").trim().to_string();
+    if s.is_empty() { Err("empty summary".into()) } else { Ok(s) } // never replace history with nothing
+}
+
+/// Returns true if `msgs` was rewritten. Summaries are cached by prefix hash and reused on later turns.
+async fn compact(app: &App, msgs: &mut Vec<Value>, tools: &Value, force: bool) -> bool {
+    let (mut sys, non_sys): (Vec<Value>, Vec<Value>) = msgs.iter().cloned().partition(|m| role(m) == "system");
+    let hashes = chain(&non_sys);
+
+    // A summary already inside the system prompt (client kept a compacted history) is folded into the next one.
+    let mut prior = String::new();
+    for m in &mut sys {
+        let t = text(m);
+        if let Some((a, b)) = t.split_once(OPEN).and_then(|(a, r)| r.split_once(CLOSE).map(|(s, z)| { prior = s.trim().into(); (a, z) })) {
+            m["content"] = format!("{a}{b}").trim().into();
+        }
+    }
+    let cached = {
+        let db = app.db.lock().unwrap();
+        (0..hashes.len()).rev().find_map(|i| db.query_row("SELECT summary FROM prefix_summaries WHERE hash = ?1", [&hashes[i]], |r| r.get::<_, String>(0))
+            .optional().ok().flatten().map(|s| (i + 1, s)))
+    };
+    let (mut done, mut changed) = (0, false);
+    if let Some((cut, s)) = cached {
+        *msgs = assemble(&sys, &s, &non_sys, cut);
+        (done, prior, changed) = (cut, s, true);
+    }
+
+    let trigger = ctx_size(app).await * 3 / 4;
+    if !force {
+        let chars: usize = msgs.iter().map(|m| text(m).len() + m["tool_calls"].to_string().len()
+            + m["content"].as_array().map_or(0, |a| a.iter().filter(|p| p["type"] != "text").count() * 4000)).sum();
+        if chars + tools.to_string().len() < trigger * 2 || count_tokens(app, msgs, tools).await < trigger { return changed; }
+    }
+    let cut = split_at(&non_sys, 4);
+    if cut <= done { return changed; }
+
+    let blocks: Vec<String> = non_sys[done..cut].iter().map(|m| {
+        let mut c = text(m);
+        if let Some(t) = m.get("tool_calls") { c += &format!(" [ToolCalls: {}]", t.to_string().chars().take(600).collect::<String>()); }
+        format!("{}: {}", role(m).to_uppercase(), c.chars().take(2000).collect::<String>())
+    }).collect();
+    let result = async {
+        let mut parts = if prior.is_empty() { vec![] } else { vec![prior.clone()] };
+        for chunk in blocks.chunks(12) { parts.push(summarize(app, chunk).await?); }
+        if parts.len() > 2 { summarize(app, &parts).await } else { Ok(parts.join("\n---\n")) }
+    }.await;
+    match result {
+        Ok(s) => {
+            let _ = app.db.lock().unwrap().execute("INSERT OR REPLACE INTO prefix_summaries (hash, summary, created_at) VALUES (?1,?2,?3)",
+                params![hashes[cut - 1], s, now()]);
+            *msgs = assemble(&sys, &s, &non_sys, cut);
+            changed = true;
+        }
+        Err(e) => eprintln!("compaction skipped: {e}"),
+    }
+    changed
+}
+
+fn fail(code: StatusCode, e: impl ToString) -> Response { (code, Json(json!({"error": e.to_string()}))).into_response() }
+
+fn pass(r: reqwest::Response) -> Response {
+    let mut b = Response::builder().status(r.status().as_u16());
+    for (k, v) in r.headers() {
+        if !["transfer-encoding", "connection", "content-length", "access-control-allow-origin"].contains(&k.as_str()) {
+            b = b.header(k.as_str(), v.as_bytes());
+        }
+    }
+    b.body(Body::from_stream(r.bytes_stream())).unwrap()
+}
+
+async fn chat(State(app): S, headers: HeaderMap, Json(mut payload): Json<Value>) -> Response {
+    let Some(mut msgs) = payload["messages"].as_array().cloned() else { return fail(StatusCode::BAD_REQUEST, "messages required") };
+    prepare(&mut msgs);
+    let given = headers.get("x-session-id").and_then(|v| v.to_str().ok()).map(String::from)
+        .or_else(|| payload.as_object_mut().and_then(|o| o.remove("session_id")).and_then(|v| v.as_str().map(String::from)));
+    let sid = given.unwrap_or_else(|| format!("ui-{}", hex(&Sha256::digest(
+        msgs.iter().find(|m| role(m) != "system").unwrap_or(&Value::Null).to_string()))));
+    spill(&mut msgs);
+    if let Err(e) = persist(&app, &sid, &msgs) { eprintln!("persist failed: {e}"); }
+    let tools = payload["tools"].clone();
+    let original = msgs.clone();
+    let mut compacted = compact(&app, &mut msgs, &tools, false).await;
+
+    for retry in [false, true] {
+        payload["messages"] = msgs.clone().into();
+        let r = match app.http.post(format!("{}/v1/chat/completions", app.upstream)).json(&payload).send().await {
+            Ok(r) => r, Err(e) => return fail(StatusCode::BAD_GATEWAY, e),
+        };
+        if r.status() == 400 && !retry {
+            let body = r.text().await.unwrap_or_default();
+            if body.contains("context") {
+                msgs = original.clone();
+                if compact(&app, &mut msgs, &tools, true).await { compacted = true; continue; }
+            }
+            return (StatusCode::BAD_REQUEST, [(header::CONTENT_TYPE, "application/json")], body).into_response();
+        }
+        if payload["stream"] == true || !r.status().is_success() { return pass(r); }
+        return match r.json::<Value>().await {
+            Ok(mut res) => {
+                res["_proxy"] = json!({"session_id": sid, "compacted": compacted, "estimated_prompt_tokens": res["usage"]["prompt_tokens"]});
+                Json(res).into_response()
+            }
+            Err(e) => fail(StatusCode::BAD_GATEWAY, e),
+        };
+    }
+    unreachable!()
+}
+
+async fn compact_now(State(app): S, Json(p): Json<Value>) -> Response {
+    let mut msgs = p["messages"].as_array().cloned().unwrap_or_default();
+    spill(&mut msgs);
+    let did = compact(&app, &mut msgs, &p["tools"], true).await;
+    let tokens = count_tokens(&app, &msgs, &p["tools"]).await;
+    Json(json!({"compacted": did, "messages": msgs, "tokens": tokens})).into_response()
+}
+
+fn rows(app: &App, sql: &str, p: impl rusqlite::Params, cols: &[&str]) -> rusqlite::Result<Vec<Value>> {
+    let db = app.db.lock().unwrap();
+    let mut st = db.prepare(sql)?;
+    let out = st.query_map(p, |r| {
+        let mut o = serde_json::Map::new();
+        for (i, c) in cols.iter().enumerate() {
+            o.insert(c.to_string(), match r.get_ref(i)? {
+                rusqlite::types::ValueRef::Integer(n) => n.into(),
+                rusqlite::types::ValueRef::Real(n) => n.into(),
+                rusqlite::types::ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned().into(),
+                _ => Value::Null,
+            });
+        }
+        Ok(Value::Object(o))
+    })?.collect();
+    out
+}
+
+async fn search(State(app): S, Query(q): Query<HashMap<String, String>>) -> Response {
+    // quote every term so input like `foo-bar` or `a:b` is not parsed as FTS5 syntax
+    let m = q.get("q").map_or("", |s| s).split_whitespace().map(|t| format!("\"{}\"", t.replace('"', "\"\""))).collect::<Vec<_>>().join(" ");
+    if m.is_empty() { return Json(json!({"results": []})).into_response(); }
+    match rows(&app, "SELECT rowid, session_id, role, substr(content,1,240) FROM messages_fts WHERE messages_fts MATCH ?1 LIMIT 15",
+        [m], &["rowid", "session_id", "role", "snippet"]) {
+        Ok(r) => Json(json!({"results": r})).into_response(),
+        Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api(State(app): S, method: Method, uri: Uri, body: Bytes) -> Response {
+    let p: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let s = |k: &str| p[k].as_str().unwrap_or("").to_string();
+    let result: Result<Value, String> = match (method.as_str(), uri.path()) {
+        ("GET", "/api/folder") => Ok(json!({"active_folder": tools::active_folder()})),
+        ("POST", "/api/folder") => tools::set_folder(&s("path")).map(|f| json!({"active_folder": f})),
+        ("POST", "/api/folder/reset") => tools::set_folder(&ws().join("workspace").to_string_lossy()).map(|f| json!({"active_folder": f})),
+        ("POST", "/api/folder/pick") => {
+            let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+                if ($d.ShowDialog((New-Object System.Windows.Forms.Form -Property @{TopMost=$true})) -eq 'OK') { [Console]::OutputEncoding = [Text.Encoding]::UTF8; $d.SelectedPath }";
+            match tools::run("powershell", &["-NoProfile", "-STA", "-Command", script], &ws(), 300).await {
+                Ok((0, out)) if !out.trim().is_empty() => tools::set_folder(out.trim()).map(|f| json!({"active_folder": f})),
+                Ok((0, _)) => Ok(json!({"active_folder": tools::active_folder(), "cancelled": true})),
+                Ok((_, out)) => Err(out),
+                Err(e) => Err(e),
+            }
+        }
+        ("GET", "/api/projects") => {
+            let mut items = vec![json!({"name": "workspace (default)", "path": ws().join("workspace")})];
+            let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+            let mut dirs: Vec<_> = std::fs::read_dir(std::path::Path::new(&home).join("Desktop")).into_iter().flatten().flatten()
+                .filter(|e| e.path().is_dir()).collect();
+            dirs.sort_by_key(|e| e.file_name());
+            items.extend(dirs.iter().map(|e| json!({"name": e.file_name().to_string_lossy(), "path": e.path()})));
+            Ok(json!({"projects": items, "active_folder": tools::active_folder()}))
+        }
+        ("GET", "/api/plugins") => Ok(json!({"plugins": tools::registry()})),
+        ("POST", "/api/plugins/install") => tools::install_plugin(&s("url"), p["install_deps"].as_bool().unwrap_or(true)).await,
+        ("POST", "/api/plugins/remove") => tools::remove_plugin(&s("name")).await.map(|ok| json!({"removed": ok})),
+        ("GET", "/sessions") => rows(&app, "SELECT id, created_at, title FROM sessions ORDER BY created_at DESC LIMIT 20", [], &["id", "created_at", "title"])
+            .map(|r| json!({"sessions": r})).map_err(|e| e.to_string()),
+        ("POST", "/ledger/update") => app.db.lock().unwrap().execute(
+            "INSERT INTO tool_execution_ledger (tool_call_id, session_id, tool_name, args_json, state, result_text, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(tool_call_id) DO UPDATE SET state=excluded.state, result_text=excluded.result_text, updated_at=excluded.updated_at",
+            params![s("tool_call_id"), s("session_id"), s("tool_name"), redact(&p["args"].to_string()), s("state"), redact(&s("result_text")), now()])
+            .map(|_| json!({"ok": true})).map_err(|e| e.to_string()),
+        ("POST", "/ledger/check") => rows(&app, "SELECT state, result_text FROM tool_execution_ledger WHERE tool_call_id = ?1 AND session_id = ?2",
+            params![s("tool_call_id"), s("session_id")], &["state", "result_text"])
+            .map(|r| json!({"entry": r.first()})).map_err(|e| e.to_string()),
+        _ => return fail(StatusCode::NOT_FOUND, "not found"),
+    };
+    match result { Ok(v) => Json(v).into_response(), Err(e) => fail(StatusCode::BAD_REQUEST, e) }
+}
+
+async fn http_mcp(Json(req): Json<Value>) -> Response {
+    // auto-approve is for the same-origin WebUI; `guard` keeps other websites out
+    match tools::mcp(&req, true).await { Some(r) => Json(r).into_response(), None => StatusCode::ACCEPTED.into_response() }
+}
+
+async fn health(State(app): S) -> Response {
+    let up = async { app.http.get(format!("{}/health", app.upstream)).send().await?.error_for_status()?.json::<Value>().await };
+    match up.await {
+        Ok(u) => Json(json!({"proxy": "ok", "upstream": u, "ctx_size": ctx_size(&app).await})).into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"proxy": "ok", "upstream_error": e.to_string()}))).into_response(),
+    }
+}
+
+async fn forward(State(app): S, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+    let Ok(body) = axum::body::to_bytes(body, 100 << 20).await else { return fail(StatusCode::PAYLOAD_TOO_LARGE, "body too large") };
+    let mut r = app.http.request(parts.method.clone(), format!("{}{path}", app.upstream)).body(body);
+    for k in [header::CONTENT_TYPE, header::ACCEPT, header::AUTHORIZATION] {
+        if let Some(v) = parts.headers.get(&k) { r = r.header(k, v); }
+    }
+    let r = match r.send().await { Ok(r) => r, Err(e) => return fail(StatusCode::BAD_GATEWAY, e) };
+    if !matches!(parts.uri.path(), "/" | "/index.html") || !r.status().is_success() { return pass(r); }
+    let mut html = r.text().await.unwrap_or_default();
+    let at = html.rfind("</body>").unwrap_or(html.len());
+    html.insert_str(at, ADDON);
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], html).into_response()
+}
+
+async fn service_worker() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "application/javascript"), (header::CACHE_CONTROL, "no-store")],
+     "self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(\
+      caches.keys().then(ks=>Promise.all(ks.map(k=>caches.delete(k)))).then(()=>self.registration.unregister())\
+      .then(()=>self.clients.matchAll()).then(cs=>cs.forEach(c=>c.navigate(c.url)))));")
+}
+
+fn local(headers: &HeaderMap, port: u16) -> bool {
+    let ok = |h: &str| h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}");
+    let get = |k| headers.get(k).map(|v: &axum::http::HeaderValue| v.to_str().unwrap_or(""));
+    get(header::HOST).is_some_and(ok) && get(header::ORIGIN).is_none_or(|o| o.strip_prefix("http://").is_some_and(ok))
+}
+
+/// This server can run shell commands: refuse other origins (CSRF) and foreign Host names (DNS rebinding).
+async fn guard(State(port): State<u16>, req: Request, next: Next) -> Response {
+    if local(req.headers(), port) { next.run(req).await } else { fail(StatusCode::FORBIDDEN, "cross-origin request refused") }
+}
+
+fn open_db(path: &std::path::Path) -> rusqlite::Result<Connection> {
+    let db = Connection::open(path)?;
+    db.busy_timeout(std::time::Duration::from_secs(30))?;
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+        CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, created_at REAL, title TEXT);
+        CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL,
+            content TEXT, tool_calls_json TEXT, tool_call_id TEXT, created_at REAL);
+        CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(session_id, role, content, content='messages', content_rowid='id');
+        CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+            INSERT INTO messages_fts(rowid, session_id, role, content) VALUES (new.id, new.session_id, new.role, coalesce(new.content,''));
+        END;
+        CREATE TABLE IF NOT EXISTS seen (session_id TEXT, hash TEXT, PRIMARY KEY (session_id, hash)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS prefix_summaries (hash TEXT PRIMARY KEY, summary TEXT NOT NULL, created_at REAL);
+        CREATE TABLE IF NOT EXISTS tool_execution_ledger (tool_call_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, tool_name TEXT NOT NULL,
+            args_json TEXT NOT NULL, state TEXT NOT NULL, result_text TEXT, updated_at REAL);")?;
+    Ok(db)
+}
+
+pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
+    for d in ["workspace", "conversations", "tool_outputs", "plugins"] { std::fs::create_dir_all(ws().join(d))?; }
+    let port: u16 = std::env::var("PROXY_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8080);
+    let upstream = std::env::var("LLAMA_UPSTREAM").unwrap_or_else(|_| "http://127.0.0.1:8079".into());
+    let app = Arc::new(App { db: Mutex::new(open_db(&ws().join("conversations/conversations.db"))?),
+        http: reqwest::Client::builder().no_proxy().build()?, upstream });
+    let mut router = Router::new()
+        .route("/v1/chat/completions", post(chat)).route("/chat/completions", post(chat))
+        .route("/compact", post(compact_now)).route("/search", get(search)).route("/health", get(health))
+        .route("/mcp", post(http_mcp)).route("/service-worker.js", get(service_worker));
+    for p in ["/api/folder", "/api/folder/reset", "/api/folder/pick", "/api/projects", "/api/plugins", "/api/plugins/install",
+        "/api/plugins/remove", "/sessions", "/ledger/update", "/ledger/check"] {
+        router = router.route(p, get(api).post(api));
+    }
+    let router = router.fallback(forward).with_state(app)
+        .layer(DefaultBodyLimit::max(100 << 20)) // the 2 MB default would reject images and long histories
+        .layer(middleware::from_fn_with_state(port, guard));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    println!("[qwen4 proxy] http://127.0.0.1:{port}");
+    axum::serve(listener, router).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn m(r: &str) -> Value { json!({"role": r, "content": r}) }
+    #[test]
+    fn compaction_keeps_template_valid() {
+        let h = [m("user"), m("assistant"), m("tool"), m("assistant"), m("tool"), m("tool"), m("tool")];
+        let cut = split_at(&h, 2);
+        assert_eq!(role(&h[cut]), "assistant");
+        let out = assemble(&[m("system")], "s", &h, cut);
+        assert_eq!(out.iter().filter(|x| role(x) == "system").count(), 1);
+        assert_eq!(role(&out[1]), "user"); // preserved from the summarized part
+    }
+    #[test]
+    fn blocks_foreign_origins() {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "127.0.0.1:8080".parse().unwrap());
+        assert!(local(&h, 8080));
+        h.insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+        assert!(!local(&h, 8080));
+        h.remove(header::ORIGIN);
+        h.insert(header::HOST, "evil.example:8080".parse().unwrap());
+        assert!(!local(&h, 8080));
+    }
+}

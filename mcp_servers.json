@@ -1,8 +1,9 @@
 {
   "mcpServers": {
     "terminal": {
-      "command": "python",
-      "args": ["c:\\Users\\jeeva\\Desktop\\local model\\mcp_terminal_server.py"]
+      "command": "c:\\Users\\jeeva\\Desktop\\local model\\target\\release\\qwen4.exe",
+      "args": ["mcp"],
+      "env": { "QWEN4_ROOT": "c:\\Users\\jeeva\\Desktop\\local model" }
     }
   }
 }

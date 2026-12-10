@@ -18,6 +18,8 @@ $supErr = Join-Path $LogDir "bg_supervisor.err.log"
 $prxOut = Join-Path $LogDir "bg_proxy.out.log"
 $prxErr = Join-Path $LogDir "bg_proxy.err.log"
 
+$Exe = Join-Path $Root "target\release\qwen4.exe"
+$env:QWEN4_ROOT = $Root
 $supProc = $null
 $prxProc = $null
 
@@ -78,10 +80,13 @@ try {
 
     # 2. Always restart compacting_proxy.py on 8080 so latest proxy/KV-cache fixes are active
     Stop-PortOwner -Port 8080
-    Get-CimInstance Win32_Process -Filter "Name='python.exe' AND CommandLine LIKE '%compacting_proxy%'" -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Get-Process -Name "qwen4" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    # Always rebuild: a no-op when nothing changed
+    & cargo build --release --manifest-path "$Root\Cargo.toml"
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed (install Rust from https://rustup.rs)" }
     Start-Sleep -Milliseconds 500
     Write-Host "[2/3] Starting unified Llama Chat + Compaction + Plugin UI on 8080..." -ForegroundColor Yellow
-    $prxProc = Start-Process -FilePath "python" -ArgumentList "`"$Root\compacting_proxy.py`"" -WorkingDirectory $Root -WindowStyle Hidden -RedirectStandardOutput $prxOut -RedirectStandardError $prxErr -PassThru
+    $prxProc = Start-Process -FilePath $Exe -ArgumentList "proxy" -WorkingDirectory $Root -WindowStyle Hidden -RedirectStandardOutput $prxOut -RedirectStandardError $prxErr -PassThru
     Wait-EndpointReady -Url "http://127.0.0.1:8080/api/folder" -Label "unified UI (8080)" -TimeoutSec 30 -Proc $prxProc -ErrLog $prxErr | Out-Null
 
     # 3. Launch interactive CLI + open http://127.0.0.1:8080 + start X-close watchdog
@@ -90,7 +95,7 @@ try {
     Write-Host "[3/3] Opening http://127.0.0.1:8080 and Qwen4 Terminal Agent..." -ForegroundColor Green
     Start-Process "http://127.0.0.1:8080"
     Write-Host ""
-    & python "$Root\qwen4_cli.py"
+    & $Exe cli
 }
 catch {
     Write-Host "`n[ERROR] $($_.Exception.Message)" -ForegroundColor Red

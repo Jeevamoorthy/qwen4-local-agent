@@ -1,0 +1,332 @@
+<script>
+(function(){
+  if(window.__q4Loaded) return; window.__q4Loaded=true;
+  let activeFolder='workspace';
+  let activeFolderPath='';
+  const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+  function q4IsDark(){
+    if(document.documentElement.classList.contains('dark')) return true;
+    const bg=getComputedStyle(document.body||document.documentElement).backgroundColor||'';
+    const m=bg.match(/\d+/g);
+    if(!m) return false;
+    return ((+m[0]*299 + +m[1]*587 + +m[2]*114)/1000) < 128;
+  }
+  function q4OpenPluginsPage(){
+    ensureModal();
+    const m=document.getElementById('q4-plugin-modal');
+    const card=document.getElementById('q4-plugin-card');
+    const dark=q4IsDark();
+    card.style.background=dark?'#18181b':'#ffffff';
+    card.style.color=dark?'#f4f4f5':'#18181b';
+    card.style.borderColor=dark?'#27272a':'#e4e4e7';
+    m.querySelectorAll('.q4-box').forEach(el=>{
+      el.style.background=dark?'#111114':'#f9fafb';
+      el.style.borderColor=dark?'#27272a':'#e4e4e7';
+    });
+    const inp=document.getElementById('q4-purl');
+    inp.style.background=dark?'#111114':'#ffffff';
+    inp.style.color=dark?'#ffffff':'#18181b';
+    inp.style.borderColor=dark?'#3f3f46':'#d4d4d8';
+    m.style.display='flex';
+    q4LoadPlugins();
+    setTimeout(()=>inp.focus(),50);
+  }
+  function ensureModal(){
+    if(document.getElementById('q4-plugin-modal')) return;
+    const m=document.createElement('div');
+    m.id='q4-plugin-modal';
+    m.style.cssText='display:none;position:fixed;inset:0;background:rgba(0,0,0,.45);backdrop-filter:blur(2px);z-index:10000;align-items:center;justify-content:center;font-family:system-ui,-apple-system,sans-serif';
+    m.innerHTML=`<div id="q4-plugin-card" style="background:#ffffff;color:#18181b;border:1px solid #e4e4e7;border-radius:16px;padding:24px;width:680px;max-width:94vw;max-height:88vh;display:flex;flex-direction:column;box-shadow:0 20px 50px rgba(0,0,0,.2)">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
+        <div>
+          <h2 style="margin:0;font-size:18px;font-weight:700">Plugins</h2>
+          <div style="font-size:12px;color:#71717a;margin-top:2px">1-step GitHub plugin &amp; binary installer for Qwen4_Workspace/plugins/</div>
+        </div>
+        <button id="q4-close-modal" style="background:transparent;color:#71717a;border:none;font-size:22px;cursor:pointer;line-height:1;padding:4px 8px">&times;</button>
+      </div>
+      <div class="q4-box" style="background:#f9fafb;border:1px solid #e4e4e7;border-radius:10px;padding:12px;margin-bottom:12px;font-size:12px;display:flex;justify-content:space-between;align-items:center;gap:10px">
+        <div>
+          <div><b>Strict Git Rule Active:</b> Pasting a Git URL in chat triggers 1-step <code>install_plugin</code> (no multi-turn browsing).</div>
+          <div style="margin-top:4px"><b>Local File MCP URL:</b> <code>http://127.0.0.1:8080/mcp</code></div>
+        </div>
+        <button id="q4-copy-mcp" style="background:#18181b;color:#fff;border:none;border-radius:8px;padding:6px 10px;cursor:pointer;font-size:11px;font-weight:600;white-space:nowrap">Copy MCP</button>
+      </div>
+      <div style="display:flex;gap:8px;margin-bottom:8px">
+        <input id="q4-purl" placeholder="https://github.com/owner/repo" style="flex:1;padding:10px 12px;border-radius:10px;border:1px solid #d4d4d8;font-size:13px;outline:none"/>
+        <button id="q4-install-btn" style="background:#2563eb;color:#fff;border:none;border-radius:10px;padding:10px 16px;cursor:pointer;font-weight:600;font-size:13px">Install Plugin</button>
+      </div>
+      <pre id="q4-pstatus" style="color:#2563eb;font-size:12px;margin:4px 0 8px;white-space:pre-wrap;min-height:16px"></pre>
+      <div style="font-size:12px;font-weight:600;color:#71717a;margin-bottom:6px">Installed Plugins</div>
+      <div id="q4-plist" style="flex:1;overflow-y:auto;font-size:12px;display:flex;flex-direction:column;gap:8px"></div>
+    </div>`;
+    document.body.appendChild(m);
+    m.onclick=(e)=>{if(e.target===m) m.style.display='none';};
+    document.getElementById('q4-close-modal').onclick=()=>{m.style.display='none';};
+    document.getElementById('q4-copy-mcp').onclick=()=>{navigator.clipboard.writeText('http://127.0.0.1:8080/mcp');document.getElementById('q4-copy-mcp').textContent='Copied!';setTimeout(()=>document.getElementById('q4-copy-mcp').textContent='Copy MCP',1500);};
+    document.getElementById('q4-install-btn').onclick=q4InstallPlugin;
+    document.getElementById('q4-purl').onkeydown=(e)=>{if(e.key==='Enter') q4InstallPlugin();};
+  }
+  function q4SyncWorkingDir(){
+    const norm=el=>(el.innerText||el.textContent||'').replace(/\s+/g,' ').trim();
+    const el=document.querySelector('[data-q4-workdir="1"]') || [...document.querySelectorAll('button,[role="button"]')].find(b=>norm(b)==='Set working directory');
+    if(!el) return;
+    el.dataset.q4Workdir='1';
+    if(!el.dataset.q4Bound){
+      el.dataset.q4Bound='1';
+      el.addEventListener('click',(e)=>{e.preventDefault();e.stopPropagation();q4ToggleProjectMenu();},true);
+    }
+    const label=activeFolderPath ? activeFolder : 'Set working directory';
+    el.title=activeFolderPath ? ('Working directory: '+activeFolderPath) : 'Set working directory';
+    const spans=[...el.querySelectorAll('span')];
+    if(spans.length){
+      spans[spans.length-1].textContent=label;
+    } else {
+      const nodes=[...el.childNodes].filter(n=>n.nodeType===3 && n.textContent.trim());
+      if(nodes.length){ nodes[nodes.length-1].textContent=' '+label; }
+      else { el.appendChild(document.createTextNode(' '+label)); }
+    }
+  }
+  function ensureSidebarAndComposer(){
+    if(!document.body) return;
+    ensureModal();
+    if(!document.getElementById('q4-side-plugins')){
+      const candidates=[...document.querySelectorAll('a,button,[role="button"]')];
+      const norm=el=>(el.innerText||el.textContent||'').replace(/\s+/g,' ').trim();
+      const anchor=candidates.find(el=>norm(el)==='Settings') || candidates.find(el=>norm(el)==='MCP');
+      if(anchor && anchor.parentElement){
+        const navItem=(anchor.parentElement.tagName==='LI'||anchor.parentElement.children.length===1)?anchor.parentElement:anchor;
+        const container=navItem.parentElement;
+        if(container){
+          const mk=(id,svgPath,txt,fn)=>{
+            const item=navItem.cloneNode(true);
+            const btn=item===anchor?item:(item.querySelector('a,button,[role="button"]')||item);
+            item.id=id;
+            btn.removeAttribute('href');
+            const svg=btn.querySelector('svg');
+            if(svg){
+              svg.setAttribute('viewBox','0 0 24 24');
+              svg.setAttribute('fill','none');
+              svg.setAttribute('stroke','currentColor');
+              svg.setAttribute('stroke-width','2');
+              svg.setAttribute('stroke-linecap','round');
+              svg.setAttribute('stroke-linejoin','round');
+              svg.innerHTML=svgPath;
+            }
+            const spans=[...btn.querySelectorAll('span,div,p')].filter(s=>norm(s)==='Settings'||norm(s)==='MCP');
+            if(spans.length){
+              spans[spans.length-1].textContent=txt;
+            } else {
+              btn.innerHTML=`<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:8px;flex-shrink:0">${svgPath}</svg><span>${txt}</span>`;
+            }
+            btn.onclick=(e)=>{e.preventDefault();e.stopPropagation();fn();};
+            return item;
+          };
+          const puzzleSvg='<path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/>';
+          const folderSvg='<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>';
+          const pItem=mk('q4-side-plugins',puzzleSvg,'Plugins',q4OpenPluginsPage);
+          const fItem=mk('q4-side-folder',folderSvg,'Folder',q4ToggleProjectMenu);
+          navItem.after(fItem);
+          navItem.after(pItem);
+        }
+      }
+    }
+    if(!document.getElementById('q4-proj-menu')){
+      const menu=document.createElement('div');
+      menu.id='q4-proj-menu';
+      menu.style.cssText='display:none;position:fixed;bottom:56px;left:14px;width:270px;background:#1a1a1f;color:#e4e4e7;border:1px solid #35353f;border-radius:12px;padding:8px;z-index:10001;box-shadow:0 10px 30px rgba(0,0,0,.55);font-family:system-ui,sans-serif';
+      menu.innerHTML=`
+        <input id="q4-proj-search" placeholder="Search Projects..." style="width:100%;padding:7px 10px;border-radius:8px;border:1px solid #333;background:#121215;color:#fff;font-size:12px;margin-bottom:6px;outline:none"/>
+        <div id="q4-proj-list" style="max-height:210px;overflow-y:auto;display:flex;flex-direction:column;gap:2px"></div>
+        <div style="border-top:1px solid #2e2e35;margin-top:6px;padding-top:6px;display:flex;flex-direction:column;gap:2px">
+          <button id="q4-proj-browse" type="button" style="background:transparent;color:#e4e4e7;border:none;text-align:left;padding:6px 8px;border-radius:6px;cursor:pointer;font-size:12px">+ Browse / New Project...</button>
+          <button id="q4-proj-none" type="button" style="background:transparent;color:#9ca3af;border:none;text-align:left;padding:6px 8px;border-radius:6px;cursor:pointer;font-size:12px">No Project (Default)</button>
+        </div>`;
+      document.body.appendChild(menu);
+      document.getElementById('q4-proj-search').oninput=q4RenderProjects;
+      document.getElementById('q4-proj-browse').onclick=async()=>{await q4PickFolder();menu.style.display='none';};
+      document.getElementById('q4-proj-none').onclick=async()=>{await q4SetFolder('');menu.style.display='none';};
+    }
+  }
+  let allProjects=[];
+  async function q4ToggleProjectMenu(){
+    const m=document.getElementById('q4-proj-menu'); if(!m){q4PickFolder();return;}
+    const open=m.style.display==='block';
+    if(open){m.style.display='none';return;}
+    try{const r=await fetch('/api/projects');const d=await r.json();allProjects=d.projects||[];}catch(e){}
+    q4RenderProjects();
+    m.style.display='block';
+    document.getElementById('q4-proj-search').focus();
+  }
+  function q4RenderProjects(){
+    const q=(document.getElementById('q4-proj-search')?.value||'').toLowerCase();
+    const list=document.getElementById('q4-proj-list'); if(!list) return;
+    list.innerHTML=allProjects.filter(p=>p.name.toLowerCase().includes(q)).map(p=>`<button type="button" data-p="${esc(p.path)}" style="background:transparent;color:#e4e4e7;border:none;text-align:left;padding:6px 8px;border-radius:6px;cursor:pointer;font-size:12px;display:flex;justify-content:space-between"><span>&#128193; ${esc(p.name)}</span><span>${p.name===activeFolder?'&#10003;':''}</span></button>`).join('');
+    list.querySelectorAll('button').forEach(b=>{b.onclick=async()=>{await q4SetFolder(b.getAttribute('data-p'));document.getElementById('q4-proj-menu').style.display='none';};});
+  }
+  async function q4SetFolder(path){
+    const url=path?'/api/folder':'/api/folder/reset';
+    const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path})});
+    if(r.ok) q4LoadFolder();
+  }
+  async function q4LoadFolder(){
+    try{const r=await fetch('/api/folder');const d=await r.json();
+      activeFolderPath=d.active_folder||'';
+      const parts=activeFolderPath.split(/[\\/]/).filter(Boolean);
+      activeFolder=parts[parts.length-1]||'Folder';
+      const el=document.getElementById('q4-folder-name'); if(el) el.textContent=activeFolder;
+      const cf=document.querySelector('#q4-proj-btn .q4-fn'); if(cf) cf.textContent=activeFolder;
+      const btn=document.getElementById('q4-folder-btn'); if(btn) btn.title='Active folder: '+activeFolderPath;
+      q4SyncWorkingDir();
+    }catch(e){}
+  }
+  async function q4PickFolder(){
+    const r=await fetch('/api/folder/pick',{method:'POST',body:'{}'});const d=await r.json();
+    if(d.active_folder) q4LoadFolder();
+  }
+  let q4PluginsCache=[];
+  async function q4LoadPlugins(){
+    try{const r=await fetch('/api/plugins');const d=await r.json();
+      q4PluginsCache=d.plugins||[];
+      const pl=document.getElementById('q4-plist'); if(!pl) return;
+      const items=q4PluginsCache;
+      if(!items.length){
+        pl.innerHTML='<div style="color:#71717a;padding:12px;text-align:center;border:1px dashed #d4d4d8;border-radius:10px">No plugins installed yet. Paste a GitHub URL above to install in 1 step.</div>';
+        return;
+      }
+      pl.innerHTML=items.map(p=>{
+        const loc=p.bin_dir||p.path||'';
+        return `<div class="q4-box" style="padding:10px 12px;border:1px solid #e4e4e7;border-radius:10px;display:flex;justify-content:space-between;align-items:flex-start;gap:10px">
+          <div style="min-width:0">
+            <div><b>${esc(p.name)}</b> <span style="color:#71717a;font-size:11px">${esc((p.detected||[]).join(', '))}</span></div>
+            <div style="color:#71717a;font-size:11px;word-break:break-all">${esc(p.url)}</div>
+            ${loc?`<div style="color:#2563eb;font-size:11px;margin-top:2px;word-break:break-all">${esc(loc)}</div>`:''}
+          </div>
+          <div style="display:flex;gap:6px;flex-shrink:0">
+            <button type="button" data-copy="${esc(loc)}" onclick="navigator.clipboard.writeText(this.dataset.copy)" style="background:transparent;border:1px solid #d4d4d8;color:inherit;border-radius:6px;padding:4px 8px;cursor:pointer;font-size:11px">Copy Path</button>
+            <button type="button" data-name="${esc(p.name)}" onclick="window.__q4RemovePlugin(this.dataset.name)" style="background:#ef4444;color:#fff;border:none;border-radius:6px;padding:4px 8px;cursor:pointer;font-size:11px">Remove</button>
+          </div>
+        </div>`;
+      }).join('');
+    }catch(e){}
+  }
+  window.__q4RemovePlugin=async(name)=>{
+    await fetch('/api/plugins/remove',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name})});
+    q4LoadPlugins();
+  };
+  async function q4InstallPlugin(){
+    const u=document.getElementById('q4-purl').value.trim();if(!u)return;
+    const st=document.getElementById('q4-pstatus');
+    st.textContent='Installing (cloning + deps/release binary)...';
+    const r=await fetch('/api/plugins/install',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:u,install_deps:true})});
+    const d=await r.json();
+    st.textContent=r.ok?('Installed '+d.name+': '+(d.logs||[]).join(' | ')):(d.error||'Failed');
+    if(r.ok) document.getElementById('q4-purl').value='';
+    q4LoadPlugins();
+  }
+  function q4InjectSlashCommands(){
+    const emptyEl=[...document.querySelectorAll('div,span,p')].find(el=>el.children.length===0 && (el.textContent||'').trim()==='No matching command');
+    if(!emptyEl) return;
+    const box=emptyEl.parentElement;
+    if(!box || box.querySelector('.q4-slash-item')) return;
+    const inp=document.querySelector('textarea, [contenteditable="true"]');
+    const val=inp?(('value' in inp?inp.value:inp.innerText)||'').trimStart():'';
+    const q=val.startsWith('/')?val.slice(1).split(/\s/)[0].toLowerCase():'';
+    const matches=q4PluginsCache.filter(p=>(p.name||'').toLowerCase().includes(q));
+    if(!matches.length) return;
+    emptyEl.style.display='none';
+    matches.forEach(p=>{
+      const row=document.createElement('button');
+      row.type='button';
+      row.className='q4-slash-item';
+      row.style.cssText='width:100%;text-align:left;padding:8px 12px;border:none;background:transparent;color:inherit;cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:12px;border-radius:8px;font-size:13px';
+      row.innerHTML=`<span style="font-weight:600">/${esc(p.name)}</span><span style="opacity:.65;font-size:12px">Installed plugin</span>`;
+      row.onmouseenter=()=>{row.style.background='rgba(128,128,128,.12)';};
+      row.onmouseleave=()=>{row.style.background='transparent';};
+      row.onmousedown=(e)=>{
+        e.preventDefault();
+        if(inp){
+          if('value' in inp){
+            const proto=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value');
+            proto.set.call(inp,'/'+p.name+' ');
+          } else {
+            inp.textContent='/'+p.name+' ';
+          }
+          inp.dispatchEvent(new Event('input',{bubbles:true}));
+          inp.focus();
+        }
+      };
+      box.appendChild(row);
+    });
+  }
+  let q4DismissedApprove='';
+  function q4SetComposer(text, autoSend){
+    const inp=document.querySelector('textarea, [contenteditable="true"]');
+    if(!inp) return;
+    if('value' in inp){
+      const proto=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value');
+      proto.set.call(inp, text);
+    } else {
+      inp.textContent=text;
+    }
+    inp.dispatchEvent(new Event('input',{bubbles:true}));
+    inp.focus();
+    if(autoSend){
+      setTimeout(()=>{
+        const form=inp.closest('form');
+        const btn=(form && (form.querySelector('button[type="submit"]') || [...form.querySelectorAll('button')].pop()))
+          || document.querySelector('button[type="submit"]');
+        if(btn && !btn.disabled) btn.click();
+      }, 40);
+    }
+  }
+  function q4UpdateApproveBar(){
+    const inp=document.querySelector('textarea, [contenteditable="true"]');
+    if(!inp) return;
+    const form=inp.closest('form') || inp.parentElement;
+    const msgs=[...document.querySelectorAll('[data-message-role="assistant"], .prose, .markdown, article')];
+    const last=msgs.length ? msgs[msgs.length-1] : null;
+    const txt=(last ? (last.innerText||last.textContent||'') : '').trim();
+    const tail=txt.slice(-450);
+    const needsApprove=/\b(say approve|reply approve|type approve|approve and i'?ll|if this looks good|shall i proceed|ready to proceed|confirm to proceed)\b/i.test(tail);
+    let bar=document.getElementById('q4-approve-bar');
+    if(!needsApprove || !tail || q4DismissedApprove===tail){
+      if(bar) bar.style.display='none';
+      return;
+    }
+    if(!bar){
+      bar=document.createElement('div');
+      bar.id='q4-approve-bar';
+      bar.style.cssText='position:fixed;bottom:92px;left:50%;transform:translateX(-50%);z-index:9997;display:flex;align-items:center;gap:8px;padding:8px 12px;border-radius:999px;border:1px solid #e4e4e7;box-shadow:0 8px 28px rgba(0,0,0,.14);font-family:system-ui,-apple-system,sans-serif;font-size:13px;transition:transform .18s ease,opacity .18s ease';
+      bar.innerHTML=`
+        <span style="font-weight:600;padding:0 4px">Ready to continue?</span>
+        <button id="q4-btn-approve" type="button" style="background:#16a34a;color:#fff;border:none;border-radius:999px;padding:6px 14px;font-weight:600;cursor:pointer;font-size:12px">&#10003; Approve</button>
+        <button id="q4-btn-adjust" type="button" style="background:transparent;color:inherit;border:1px solid #d4d4d8;border-radius:999px;padding:6px 12px;font-weight:500;cursor:pointer;font-size:12px">&#9998; Adjust...</button>
+        <button id="q4-btn-dismiss" type="button" title="Dismiss" style="background:transparent;color:#71717a;border:none;cursor:pointer;font-size:15px;padding:0 4px;line-height:1">&times;</button>`;
+      document.body.appendChild(bar);
+      document.getElementById('q4-btn-approve').onclick=()=>{q4DismissedApprove=bar.dataset.tail||'';bar.style.display='none';q4SetComposer('approve',true);};
+      document.getElementById('q4-btn-adjust').onclick=()=>{q4DismissedApprove=bar.dataset.tail||'';bar.style.display='none';q4SetComposer('Adjust: ',false);};
+      document.getElementById('q4-btn-dismiss').onclick=()=>{q4DismissedApprove=bar.dataset.tail||'';bar.style.display='none';};
+    }
+    const dark=q4IsDark();
+    bar.style.background=dark?'#18181b':'#ffffff';
+    bar.style.color=dark?'#f4f4f5':'#18181b';
+    bar.style.borderColor=dark?'#27272a':'#e4e4e7';
+    if(form){
+      const r=form.getBoundingClientRect();
+      if(r.width>0){
+        bar.style.left=(r.left + r.width/2)+'px';
+        bar.style.bottom=(window.innerHeight - r.top + 10)+'px';
+      }
+    }
+    bar.dataset.tail=tail;
+    bar.style.display='flex';
+  }
+  let q4Pending=0;
+  const q4Tick=()=>{q4Pending=0;ensureSidebarAndComposer();q4SyncWorkingDir();q4InjectSlashCommands();q4UpdateApproveBar();};
+  new MutationObserver(()=>{if(!q4Pending) q4Pending=setTimeout(q4Tick,250);}).observe(document.documentElement,{childList:true,subtree:true});
+  q4Tick();
+  if('serviceWorker' in navigator){navigator.serviceWorker.getRegistrations().then(rs=>rs.forEach(r=>r.unregister())).catch(()=>{});}
+  q4LoadFolder();
+  q4LoadPlugins();
+})();
+</script>

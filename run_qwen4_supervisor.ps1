@@ -344,7 +344,7 @@ while ($attempt -le $maxRetries) {
             "CUDA_OOM" {
                 if ($mNow.AvailPhysGiB -lt 4.0) { throw "CUDA_OOM recovery aborted: insufficient RAM ($($mNow.AvailPhysGiB) GiB) to offload more experts to CPU." }
                 $curMoeCache = [math]::Min($curMoeCache, 512)
-                $curNCpuMoe = [math]::Min($curNCpuMoe + 4, 34)
+                $curNCpuMoe = $curNCpuMoe + 4   # more experts on CPU = less VRAM (old Min(.., 34) moved them back to the GPU)
                 $curCtx = [math]::Min($curCtx, 8192)
             }
             "RAM_EXHAUSTION" {
