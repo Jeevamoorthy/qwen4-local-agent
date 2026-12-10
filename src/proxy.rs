@@ -309,6 +309,38 @@ async fn api(State(app): S, method: Method, uri: Uri, body: Bytes) -> Response {
             items.extend(dirs.iter().map(|e| json!({"name": e.file_name().to_string_lossy(), "path": e.path()})));
             Ok(json!({"projects": items, "active_folder": tools::active_folder()}))
         }
+        ("GET", "/api/ctx") => Ok(json!({"ctx_size": ctx_size(&app).await})),
+        ("POST", "/api/ctx") => {
+            let ctx = p["ctx"].as_u64().unwrap_or(0) as usize;
+            if !(4096..=1_048_576).contains(&ctx) {
+                return fail(StatusCode::BAD_REQUEST, "ctx must be between 4096 and 1048576");
+            }
+            let root = ws().parent().map(|x| x.to_path_buf()).unwrap_or_else(ws);
+            let sup = root.join("run_qwen4_supervisor.ps1");
+            if !sup.exists() { return fail(StatusCode::BAD_REQUEST, "run_qwen4_supervisor.ps1 not found"); }
+            let kill = "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.CommandLine -like '*run_qwen4_supervisor.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; Get-Process -Name llama-server -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue";
+            let _ = tools::run("powershell", &["-NoProfile", "-Command", kill], &root, 15).await;
+            let log_dir = ws().join("logs");
+            let _ = std::fs::create_dir_all(&log_dir);
+            let out_f = std::fs::File::create(log_dir.join("bg_supervisor.out.log")).map_err(|e| e.to_string());
+            let err_f = std::fs::File::create(log_dir.join("bg_supervisor.err.log")).map_err(|e| e.to_string());
+            match (out_f, err_f) {
+                (Ok(o), Ok(e)) => {
+                    let mut cmd = std::process::Command::new("powershell.exe");
+                    let ctx_str = ctx.to_string();
+                    let sup_str = sup.to_string_lossy().to_string();
+                    let mut args = vec!["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", &sup_str, "-Port", "8079", "-SkipHash", "-SkipPreflightRam", "-CtxSize", &ctx_str];
+                    if ctx > 131_072 { args.push("-NoKvOffload"); }
+                    cmd.args(&args).current_dir(&root).stdout(o).stderr(e);
+                    #[cfg(windows)] {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+                    }
+                    cmd.spawn().map(|_| json!({"ok": true, "ctx_size": ctx})).map_err(|er| er.to_string())
+                }
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            }
+        }
         ("GET", "/api/plugins") => Ok(json!({"plugins": tools::registry()})),
         ("POST", "/api/plugins/install") => tools::install_plugin(&s("url"), p["install_deps"].as_bool().unwrap_or(true)).await,
         ("POST", "/api/plugins/remove") => tools::remove_plugin(&s("name")).await.map(|ok| json!({"removed": ok})),
@@ -402,7 +434,7 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .route("/v1/chat/completions", post(chat)).route("/chat/completions", post(chat))
         .route("/compact", post(compact_now)).route("/search", get(search)).route("/health", get(health))
         .route("/mcp", post(http_mcp)).route("/service-worker.js", get(service_worker));
-    for p in ["/api/folder", "/api/folder/reset", "/api/folder/pick", "/api/projects", "/api/plugins", "/api/plugins/install",
+    for p in ["/api/folder", "/api/folder/reset", "/api/folder/pick", "/api/projects", "/api/ctx", "/api/plugins", "/api/plugins/install",
         "/api/plugins/remove", "/sessions", "/ledger/update", "/ledger/check"] {
         router = router.route(p, get(api).post(api));
     }
