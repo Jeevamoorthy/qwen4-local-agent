@@ -66,63 +66,24 @@
     document.getElementById('q4-install-btn').onclick=q4InstallPlugin;
     document.getElementById('q4-purl').onkeydown=(e)=>{if(e.key==='Enter') q4InstallPlugin();};
   }
-  let q4ApplyingCwd=false;
-  let q4LastAppliedCwd='';
-  function q4FindWorkdirBtn(){
-    const norm=el=>(el.innerText||el.textContent||'').replace(/\s+/g,' ').trim();
-    return document.querySelector('[data-q4-workdir="1"]')
-      || [...document.querySelectorAll('button,[role="button"]')].find(b=>norm(b)==='Set working directory' || (b.textContent||'').includes('Open working directory picker'));
-  }
   function q4SyncWorkingDir(){
     const norm=el=>(el.innerText||el.textContent||'').replace(/\s+/g,' ').trim();
-    const el=q4FindWorkdirBtn();
+    const el=document.querySelector('[data-q4-workdir="1"]') || [...document.querySelectorAll('button,[role="button"]')].find(b=>norm(b)==='Set working directory');
     if(!el) return;
     el.dataset.q4Workdir='1';
-    if(activeFolderPath){
-      el.title='Working directory: '+activeFolderPath;
-      if(norm(el)==='Set working directory' && !q4ApplyingCwd && q4LastAppliedCwd!==activeFolderPath){
-        q4ApplyNativeWorkingDir(activeFolderPath);
-      }
+    if(!el.dataset.q4Bound){
+      el.dataset.q4Bound='1';
+      el.addEventListener('click',(e)=>{e.preventDefault();e.stopPropagation();q4ToggleProjectMenu();},true);
     }
-  }
-  function q4ApplyNativeWorkingDir(fullPath){
-    if(!fullPath || q4ApplyingCwd) return;
-    const btn=q4FindWorkdirBtn();
-    if(!btn) return;
-    btn.dataset.q4Workdir='1';
-    q4ApplyingCwd=true;
-    q4LastAppliedCwd=fullPath;
-    const sendEnter=(inp)=>{
-      ['keydown','keypress','keyup'].forEach(t=>inp.dispatchEvent(new KeyboardEvent(t,{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true})));
-    };
-    const fillAndCommit=()=>{
-      const inp=document.querySelector('input[placeholder="Choose working directory"]');
-      if(!inp){ q4ApplyingCwd=false; return; }
-      inp.focus();
-      const proto=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');
-      proto.set.call(inp, fullPath);
-      inp.dispatchEvent(new Event('input',{bubbles:true}));
-      setTimeout(()=>{
-        sendEnter(inp);
-        setTimeout(()=>{
-          const still=document.querySelector('input[placeholder="Choose working directory"]');
-          if(still){
-            const firstRes=still.closest('div')?.parentElement?.querySelector('[data-result-index="0"], button');
-            if(firstRes && !firstRes.textContent.includes('Browse') && !firstRes.textContent.includes('Clear')){
-              firstRes.click();
-            } else {
-              sendEnter(still);
-            }
-          }
-          setTimeout(()=>{ q4ApplyingCwd=false; }, 150);
-        }, 250);
-      }, 350);
-    };
-    if(document.querySelector('input[placeholder="Choose working directory"]')){
-      fillAndCommit();
+    const label=activeFolderPath ? activeFolder : 'Set working directory';
+    el.title=activeFolderPath ? ('Working directory: '+activeFolderPath) : 'Set working directory';
+    const spans=[...el.querySelectorAll('span')];
+    if(spans.length){
+      spans[spans.length-1].textContent=label;
     } else {
-      btn.click();
-      setTimeout(fillAndCommit, 100);
+      const nodes=[...el.childNodes].filter(n=>n.nodeType===3 && n.textContent.trim());
+      if(nodes.length){ nodes[nodes.length-1].textContent=' '+label; }
+      else { el.appendChild(document.createTextNode(' '+label)); }
     }
   }
   function ensureSidebarAndComposer(){
@@ -205,10 +166,7 @@
   async function q4SetFolder(path){
     const url=path?'/api/folder':'/api/folder/reset';
     const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path})});
-    if(r.ok){
-      await q4LoadFolder();
-      if(activeFolderPath) q4ApplyNativeWorkingDir(activeFolderPath);
-    }
+    if(r.ok) q4LoadFolder();
   }
   async function q4LoadFolder(){
     try{const r=await fetch('/api/folder');const d=await r.json();
@@ -223,10 +181,7 @@
   }
   async function q4PickFolder(){
     const r=await fetch('/api/folder/pick',{method:'POST',body:'{}'});const d=await r.json();
-    if(d.active_folder){
-      await q4LoadFolder();
-      if(activeFolderPath) q4ApplyNativeWorkingDir(activeFolderPath);
-    }
+    if(d.active_folder) q4LoadFolder();
   }
   let q4PluginsCache=[];
   async function q4LoadPlugins(){
@@ -385,7 +340,7 @@
         await new Promise(res=>setTimeout(res,2000));
         try{
           const h=await fetch('/health');const hd=await h.json();
-          if(hd.upstream==='ok'){
+          if(h.ok && (hd.upstream==='ok' || hd.upstream?.status==='ok')){
             activeCtxSize=hd.ctx_size||val;
             if(st) st.textContent='Ready!';
             setTimeout(()=>location.reload(),300);

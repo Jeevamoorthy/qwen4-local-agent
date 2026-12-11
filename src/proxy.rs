@@ -44,11 +44,25 @@ fn prepare(msgs: &mut Vec<Value>) {
         let (cmd, task) = rest.split_once(' ').unwrap_or((rest, ""));
         if let Some(e) = tools::find_plugin(cmd) { m["content"] = tools::plugin_prompt(&e, task.trim()).into(); }
     }
-    if msgs.iter().any(|m| role(m) == "system" && text(m).contains("[STRICT_PLUGIN_RULE]")) { return; }
-    match msgs.first_mut() {
-        Some(m) if role(m) == "system" && m["content"].is_string() =>
-            m["content"] = format!("{}\n\n{PLUGIN_RULE}", text(m).trim_end()).into(),
-        _ => msgs.insert(0, json!({"role": "system", "content": PLUGIN_RULE})),
+    if !msgs.iter().any(|m| role(m) == "system" && text(m).contains("[STRICT_PLUGIN_RULE]")) {
+        match msgs.first_mut() {
+            Some(m) if role(m) == "system" && m["content"].is_string() =>
+                m["content"] = format!("{}\n\n{PLUGIN_RULE}", text(m).trim_end()).into(),
+            _ => msgs.insert(0, json!({"role": "system", "content": PLUGIN_RULE})),
+        }
+    }
+    let cwd_rule = format!(
+        "[ACTIVE_WORKING_DIRECTORY]\nThe user's selected project working directory is: {}\n\
+        ALWAYS save, create, edit, and run session code/files inside this directory (ignore any default server process CWD).",
+        tools::active_folder().display()
+    );
+    if let Some(m) = msgs.first_mut().filter(|m| role(m) == "system" && m["content"].is_string()) {
+        let cur = text(m);
+        let cleaned = match cur.find("[ACTIVE_WORKING_DIRECTORY]") {
+            Some(idx) => cur[..idx].trim_end(),
+            None => cur.trim_end(),
+        };
+        m["content"] = format!("{cleaned}\n\n{cwd_rule}").into();
     }
 }
 
@@ -322,24 +336,21 @@ async fn api(State(app): S, method: Method, uri: Uri, body: Bytes) -> Response {
             let _ = tools::run("powershell", &["-NoProfile", "-Command", kill], &root, 15).await;
             let log_dir = ws().join("logs");
             let _ = std::fs::create_dir_all(&log_dir);
-            let out_f = std::fs::File::create(log_dir.join("bg_supervisor.out.log")).map_err(|e| e.to_string());
-            let err_f = std::fs::File::create(log_dir.join("bg_supervisor.err.log")).map_err(|e| e.to_string());
-            match (out_f, err_f) {
-                (Ok(o), Ok(e)) => {
-                    let mut cmd = std::process::Command::new("powershell.exe");
-                    let ctx_str = ctx.to_string();
-                    let sup_str = sup.to_string_lossy().to_string();
-                    let mut args = vec!["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", &sup_str, "-Port", "8079", "-SkipHash", "-SkipPreflightRam", "-CtxSize", &ctx_str];
-                    if ctx > 131_072 { args.push("-NoKvOffload"); }
-                    cmd.args(&args).current_dir(&root).stdout(o).stderr(e);
-                    #[cfg(windows)] {
-                        use std::os::windows::process::CommandExt;
-                        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-                    }
-                    cmd.spawn().map(|_| json!({"ok": true, "ctx_size": ctx})).map_err(|er| er.to_string())
-                }
-                (Err(e), _) | (_, Err(e)) => Err(e),
+            let out_s = std::fs::File::create(log_dir.join("bg_supervisor_ctx.out.log"))
+                .map(std::process::Stdio::from).unwrap_or_else(|_| std::process::Stdio::null());
+            let err_s = std::fs::File::create(log_dir.join("bg_supervisor_ctx.err.log"))
+                .map(std::process::Stdio::from).unwrap_or_else(|_| std::process::Stdio::null());
+            let mut cmd = std::process::Command::new("powershell.exe");
+            let ctx_str = ctx.to_string();
+            let sup_str = sup.to_string_lossy().to_string();
+            let mut args = vec!["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", &sup_str, "-Port", "8079", "-SkipHash", "-SkipPreflightRam", "-CtxSize", &ctx_str];
+            if ctx >= 65_536 { args.push("-NoKvOffload"); }
+            cmd.args(&args).current_dir(&root).stdout(out_s).stderr(err_s);
+            #[cfg(windows)] {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
             }
+            cmd.spawn().map(|_| json!({"ok": true, "ctx_size": ctx})).map_err(|er| er.to_string())
         }
         ("GET", "/api/plugins") => Ok(json!({"plugins": tools::registry()})),
         ("POST", "/api/plugins/install") => tools::install_plugin(&s("url"), p["install_deps"].as_bool().unwrap_or(true)).await,

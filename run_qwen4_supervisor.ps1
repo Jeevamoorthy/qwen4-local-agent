@@ -8,15 +8,18 @@
 param(
     [string]$ManifestPath = "$PSScriptRoot\manifest.json",
     [int]$Port = 8079,
-    [int]$NCpuMoe = 37,
-    [int]$MoeCacheMiB = 768,
-    [int]$CtxSize = 131072,
-    [int]$CacheRamMiB = 128,
+    [int]$NCpuMoe = 36,
+    [int]$MoeCacheMiB = 1792,
+    [int]$CtxSize = 16384,
+    [int]$CacheRamMiB = 512,
+    [int]$SpecDraftMax = 4,
+    [double]$MoeCacheCpuShare = 0.0,
+    [double]$TargetMaxRamGiB = 18.8,
     [int]$ReasoningBudget = 4096,
     [int]$BatchSize = 1024,
     [int]$UBatchSize = 256,
     [string]$KvType = "q4_0",
-    [string]$LoadMode = "dio",
+    [string]$LoadMode = "mmap",
     [switch]$LowRamMode,
     [switch]$NoVision,
     [switch]$NoKvOffload,
@@ -55,6 +58,27 @@ public class MemStatus {
     [DllImport("psapi.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool EmptyWorkingSet(IntPtr hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool SetProcessWorkingSetSizeEx(IntPtr hProcess, UIntPtr dwMinimumWorkingSetSize, UIntPtr dwMaximumWorkingSetSize, uint Flags);
+
+    public static bool CapWorkingSet(int pid, ulong minBytes, ulong maxBytes) {
+        IntPtr h = OpenProcess(0x0100 | 0x0400, false, pid);
+        if (h == IntPtr.Zero) return false;
+        try {
+            return SetProcessWorkingSetSizeEx(h, new UIntPtr(minBytes), new UIntPtr(maxBytes), 8);
+        } finally {
+            CloseHandle(h);
+        }
+    }
 
     public static MEMORYSTATUSEX Get() {
         var m = new MEMORYSTATUSEX();
@@ -209,8 +233,9 @@ while ($attempt -le $maxRetries) {
         "-lm", $LoadMode,
         "--n-cpu-moe", "$curNCpuMoe",
         "--moe-cache-mib", "$curMoeCache",
+        "--moe-cache-cpu-share", "$MoeCacheCpuShare",
         "--spec-type", "draft-mtp",
-        "--spec-draft-n-max", "2",
+        "--spec-draft-n-max", "$SpecDraftMax",
         "-fa", "on",
         "--cache-type-k", $KvType,
         "--cache-type-v", $KvType,
@@ -220,7 +245,10 @@ while ($attempt -le $maxRetries) {
         "-c", "$curCtx",
         "-b", "$BatchSize",
         "-ub", "$UBatchSize",
-        "-t", "8"
+        "-t", "8",
+        "-tb", "16",
+        "--poll", "100",
+        "--prio", "0"
     )
     if ($LowRamMode) {
         $ServerArgs += @("--lazy-mode", "on")
@@ -300,6 +328,7 @@ while ($attempt -le $maxRetries) {
         }
 
         Write-Host "[Supervisor] Server READY at http://127.0.0.1:$Port (CTRL+C to stop cleanly)" -ForegroundColor Green
+        $ssdCooldown = 0
         while (-not $proc.HasExited) {
             $m = Get-HostMemorySnapshot
             $g = Get-GpuSnapshot
@@ -307,15 +336,29 @@ while ($attempt -le $maxRetries) {
             $privMiB = if ($pInfo) { [math]::Round($pInfo.PrivateMemorySize64 / 1MB, 1) } else { 0 }
             $wsMiB   = if ($pInfo) { [math]::Round($pInfo.WorkingSet64 / 1MB, 1) } else { 0 }
 
-            $ctr = Get-Counter -Counter "\Memory\Page Reads/sec","\Memory\Page Writes/sec","\PhysicalDisk(_Total)\Disk Read Bytes/sec" -ErrorAction SilentlyContinue
+            $ctr = Get-Counter -Counter "\Memory\Page Reads/sec","\Memory\Page Writes/sec","\PhysicalDisk(_Total)\Disk Read Bytes/sec","\PhysicalDisk(_Total)\% Disk Time" -ErrorAction SilentlyContinue
             $pReads  = if ($ctr) { [math]::Round($ctr.CounterSamples[0].CookedValue, 1) } else { 0 }
             $pWrites = if ($ctr) { [math]::Round($ctr.CounterSamples[1].CookedValue, 1) } else { 0 }
             $diskMBs = if ($ctr) { [math]::Round($ctr.CounterSamples[2].CookedValue / 1MB, 2) } else { 0 }
+            $diskPct = if ($ctr) { [math]::Round($ctr.CounterSamples[3].CookedValue, 1) } else { 0 }
 
             "$((Get-Date).ToString('o')),running,$($m.AvailPhysGiB),$($m.CommitUsedGiB),$privMiB,$wsMiB,$($g.UsedMiB),$($g.FreeMiB),$($g.TempC),$pReads,$pWrites,$diskMBs" | Add-Content $telemetryCsv
 
-            if ($LowRamMode -and $pInfo) {
-                [MemStatus]::EmptyWorkingSet($pInfo.Handle) | Out-Null
+            if ($diskPct -ge 80 -or $pReads -gt 120) {
+                $ssdCooldown = 6
+                Write-Warning "[Supervisor] SSD busy (${diskPct}%, PageReads=$pReads/s) - pausing RAM trim for 30s to prevent 100% SSD."
+            } elseif ($ssdCooldown -gt 0) {
+                $ssdCooldown--
+            }
+
+            $usedRamGiB = [math]::Round($m.TotalPhysGiB - $m.AvailPhysGiB, 2)
+            if ($ssdCooldown -le 0 -and $diskPct -lt 45 -and $pReads -lt 60) {
+                if ($LowRamMode -and $pInfo) {
+                    [MemStatus]::EmptyWorkingSet($pInfo.Handle) | Out-Null
+                } elseif ($TargetMaxRamGiB -gt 0 -and $usedRamGiB -gt $TargetMaxRamGiB -and $pInfo) {
+                    $targetWsGiB = [math]::Max(4.0, ($wsMiB / 1024.0) - ($usedRamGiB - $TargetMaxRamGiB) - 0.5)
+                    [MemStatus]::CapWorkingSet($proc.Id, [uint64]2147483648, [uint64]($targetWsGiB * 1GB)) | Out-Null
+                }
             }
             if ($m.AvailPhysGiB -lt 2.5) {
                 Write-Warning "[Supervisor] Available RAM dropped to $($m.AvailPhysGiB) GiB (< 2.5 GiB reserve)!"
@@ -343,9 +386,9 @@ while ($attempt -le $maxRetries) {
         switch ($fClass) {
             "CUDA_OOM" {
                 if ($mNow.AvailPhysGiB -lt 4.0) { throw "CUDA_OOM recovery aborted: insufficient RAM ($($mNow.AvailPhysGiB) GiB) to offload more experts to CPU." }
-                $curMoeCache = [math]::Min($curMoeCache, 512)
-                $curNCpuMoe = $curNCpuMoe + 4   # more experts on CPU = less VRAM (old Min(.., 34) moved them back to the GPU)
-                $curCtx = [math]::Min($curCtx, 8192)
+                $curMoeCache = [math]::Min($curMoeCache, 1280)
+                $curNCpuMoe = $curNCpuMoe + 1   # step 1 MoE layer (~450 MiB) to CPU instead of +4 so VRAM stays full
+                $curCtx = [math]::Min($curCtx, 16384)
             }
             "RAM_EXHAUSTION" {
                 $useNoCachePrompt = $true
