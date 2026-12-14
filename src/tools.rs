@@ -66,9 +66,13 @@ pub fn tool_list() -> Value {
 }
 
 async fn capped(mut r: impl AsyncRead + Unpin, max: usize) -> Vec<u8> {
-    let (mut out, mut buf) = (Vec::new(), [0u8; 4096]);
+    let (mut out, mut buf) = (Vec::with_capacity(max.min(1 << 16)), [0u8; 4096]);
     while let Ok(n @ 1..) = r.read(&mut buf).await {
-        out.extend_from_slice(&buf[..n.min(max - out.len())]); // keep draining so the child never blocks
+        // once `out` is full, `max - out.len()` would underflow (panic in debug, wrap to usize::MAX
+        // in release, defeating the cap entirely); saturating_sub keeps `room` at 0 and we still
+        // drain the pipe below so the child process never blocks on a full stdout/stderr buffer.
+        let room = max.saturating_sub(out.len());
+        out.extend_from_slice(&buf[..n.min(room)]);
     }
     out
 }
@@ -187,8 +191,12 @@ async fn release_binary(url: &str, dest: &Path) -> Res<Option<String>> {
     let rel: Value = resp.json().await.unwrap_or_default();
     let asset = rel["assets"].as_array().into_iter().flatten().filter(|a| {
         let n = a["name"].as_str().unwrap_or("").to_lowercase();
-        // "darwin" contains "win", so exclude it explicitly
-        n.ends_with(".zip") && n.contains("win") && !n.contains("darwin") && ["x86_64", "amd64", "x64"].iter().any(|k| n.contains(k))
+        // "darwin" contains "win" as a substring, so exclude Apple builds explicitly;
+        // also exclude arm64/aarch64 Windows builds, which can otherwise still pass the x64 keyword
+        // check below if their filename also happens to mention "x64" (e.g. "win-arm64-x64-compat.zip")
+        n.ends_with(".zip") && n.contains("win") && !n.contains("darwin")
+            && !n.contains("arm64") && !n.contains("aarch64")
+            && ["x86_64", "amd64", "x64"].iter().any(|k| n.contains(k))
     }).min_by_key(|a| a["name"].as_str().unwrap_or("").len());
     let Some(dl) = asset.and_then(|a| a["browser_download_url"].as_str()) else { return Ok(None) };
     let bin = dest.join("bin");

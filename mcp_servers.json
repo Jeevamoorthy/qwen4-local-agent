@@ -4,6 +4,18 @@
       "command": "c:\\Users\\jeeva\\Desktop\\local model\\target\\release\\qwen4.exe",
       "args": ["mcp"],
       "env": { "QWEN4_ROOT": "c:\\Users\\jeeva\\Desktop\\local model" }
+    },
+    "context-mode": {
+      "command": "context-mode",
+      "args": ["server"]
+    },
+    "serena": {
+      "command": "serena",
+      "args": ["start-mcp-server"]
+    },
+    "graphify": {
+      "command": "graphify-mcp",
+      "args": []
     }
   }
 }

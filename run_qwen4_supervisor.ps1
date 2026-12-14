@@ -9,30 +9,37 @@ param(
     [string]$ManifestPath = "$PSScriptRoot\manifest.json",
     [int]$Port = 8079,
     [int]$NCpuMoe = 36,
-    [int]$MoeCacheMiB = 1792,
-    [int]$CtxSize = 16384,
-    [int]$CacheRamMiB = 512,
-    [int]$SpecDraftMax = 4,
-    [double]$MoeCacheCpuShare = 0.0,
-    [double]$TargetMaxRamGiB = 18.8,
-    [int]$ReasoningBudget = 4096,
-    [int]$BatchSize = 1024,
-    [int]$UBatchSize = 256,
+    [int]$MoeCacheMiB = 1408,
+    [int]$CtxSize = 65536,
+    [int]$CacheRamMiB = 256,
+    [int]$SpecDraftMax = 10,
+    [double]$MoeCacheCpuShare = 0.8,
+    [double]$TargetMaxRamGiB = 22.5,
+    [int]$ReasoningBudget = 1024,
+    [int]$BatchSize = 2048,
+    [int]$UBatchSize = 512,
+    [int]$Threads = 8,       # 8 physical cores on Ryzen 7 7435HS (61.47 t/s vs 57.50 t/s at -t 16)
+    [int]$ThreadsBatch = 16, # 16 threads for prompt batching
+    [int]$Prio = 2,
     [string]$KvType = "q4_0",
-    [string]$LoadMode = "mmap",
+    [string]$LoadMode = "none",
+    [string]$LazyMode = "off",
     [switch]$LowRamMode,
     [switch]$NoVision,
+    [switch]$WithVision,
     [switch]$NoKvOffload,
-    [double]$MinPreflightRamGiB = 17.5,
-    [int]$VramReserveMiB = 512,
+    [double]$MinPreflightRamGiB = 6.0,
+    [int]$VramReserveMiB = 256,
     [switch]$LeakTestMode,
     [switch]$SkipHash,
     [switch]$SkipPreflightRam,
+    [switch]$FastBoot,
     [switch]$AuditOnly
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+if (-not $WithVision) { $NoVision = $true }
 
 # --- Win32 Memory Helper (works without CIM/WMI) ---
 Add-Type -TypeDefinition @"
@@ -85,6 +92,17 @@ public class MemStatus {
         if (!GlobalMemoryStatusEx(m)) throw new System.ComponentModel.Win32Exception();
         return m;
     }
+
+    public static void PrefetchSequential(string path, long maxBytes) {
+        byte[] buf = new byte[4 * 1024 * 1024];
+        using (var fs = new System.IO.FileStream(path, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite, buf.Length, System.IO.FileOptions.SequentialScan)) {
+            long total = 0;
+            int n;
+            while (total < maxBytes && (n = fs.Read(buf, 0, (int)Math.Min(buf.Length, maxBytes - total))) > 0) {
+                total += n;
+            }
+        }
+    }
 }
 "@
 
@@ -101,8 +119,23 @@ function Get-HostMemorySnapshot {
     }
 }
 
+function Invoke-HiddenExe {
+    param([string]$File, [string]$ArgString)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $File
+    $psi.Arguments = $ArgString
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $out = $p.StandardOutput.ReadToEnd()
+    $p.WaitForExit(10000) | Out-Null
+    return $out
+}
+
 function Get-GpuSnapshot {
-    $raw = & nvidia-smi --query-gpu=memory.total,memory.used,memory.free,temperature.gpu,power.draw --format=csv,noheader,nounits
+    $raw = (Invoke-HiddenExe "nvidia-smi" "--query-gpu=memory.total,memory.used,memory.free,temperature.gpu,power.draw --format=csv,noheader,nounits").Trim()
     $parts = ($raw -split ',').ForEach({ $_.Trim() })
     return [pscustomobject]@{
         TotalMiB = [int]$parts[0]
@@ -114,7 +147,7 @@ function Get-GpuSnapshot {
 }
 
 function Get-CudaComputeProcs {
-    $out = & nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits 2>$null
+    $out = (Invoke-HiddenExe "nvidia-smi" "--query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits") -split "`r?`n"
     if (-not $out) { return @() }
     return @($out | Where-Object { $_ -match '\S' })
 }
@@ -207,7 +240,23 @@ if ($maxVramMiB -lt 5600) {
     throw "Preflight ABORT: Dynamic MaxVramMiB ($maxVramMiB MiB) < 5600 MiB minimum safe floor. Close GPU-heavy apps."
 }
 
+# --- Auto-detect CPU thread counts instead of using a one-size-fits-all guess ---
+$logicalCores = [Environment]::ProcessorCount
+if ($Threads -le 0) { $Threads = [math]::Max(4, [math]::Min($logicalCores, 16)) }
+if ($ThreadsBatch -le 0) { $ThreadsBatch = [math]::Max($Threads, [math]::Min($logicalCores, 24)) }
+Write-Host "[Preflight] Logical cores detected: $logicalCores -> -t $Threads, -tb $ThreadsBatch" -ForegroundColor Cyan
+
 $modelPath = Join-Path $manifest.model.local_dir $manifest.model.shards[0].filename
+if (-not $FastBoot) {
+    Write-Host "[Prefetch] Warming Windows Standby cache for hot model prefix (2 GiB)..." -ForegroundColor Cyan
+    try { [MemStatus]::PrefetchSequential($modelPath, 2147483648L) } catch { Write-Warning "[Prefetch] Skipped: $($_.Exception.Message)" }
+}
+$modelsIniPath = Join-Path $PSScriptRoot "models.ini"
+$useRouter = $false
+if (Test-Path $modelsIniPath) {
+    $q4Path = Join-Path $manifest.model.local_dir "Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf"
+    if (Test-Path $q4Path) { $useRouter = $true }
+}
 $attempt = 0
 $maxRetries = 1
 $curNCpuMoe = $NCpuMoe
@@ -221,8 +270,13 @@ while ($attempt -le $maxRetries) {
     $stderrLog = Join-Path $logDir "server_stderr_${ts}_try${attempt}.log"
 
     if ($LowRamMode) { $LoadMode = "mmap" }
-    $ServerArgs = @(
-        "-m", $modelPath,
+    $ServerArgs = @()
+    if ($useRouter) {
+        $ServerArgs += @("--models-preset", $modelsIniPath, "--models-max", "1")
+    } else {
+        $ServerArgs += @("-m", $modelPath)
+    }
+    $ServerArgs += @(
         "--host", "127.0.0.1",
         "--port", "$Port",
         "-np", "1",
@@ -236,6 +290,7 @@ while ($attempt -le $maxRetries) {
         "--moe-cache-cpu-share", "$MoeCacheCpuShare",
         "--spec-type", "draft-mtp",
         "--spec-draft-n-max", "$SpecDraftMax",
+        "--spec-draft-p-min", "0.1",
         "-fa", "on",
         "--cache-type-k", $KvType,
         "--cache-type-v", $KvType,
@@ -245,20 +300,18 @@ while ($attempt -le $maxRetries) {
         "-c", "$curCtx",
         "-b", "$BatchSize",
         "-ub", "$UBatchSize",
-        "-t", "8",
-        "-tb", "16",
+        "-t", "$Threads",
+        "-tb", "$ThreadsBatch",
         "--poll", "100",
-        "--prio", "0"
+        "--prio", "$Prio"
     )
-    if ($LowRamMode) {
-        $ServerArgs += @("--lazy-mode", "on")
-    } elseif ($LoadMode -eq "mmap") {
-        $ServerArgs += @("--lazy-mode", "auto")
+    if ($LoadMode -eq "mmap") {
+        $ServerArgs += @("--lazy-mode", $LazyMode)
     }
     if ($NoKvOffload) {
         $ServerArgs += "--no-kv-offload"
     }
-    if (-not $NoVision -and $manifest.model.PSObject.Properties['mmproj'] -and $manifest.model.mmproj) {
+    if (-not $useRouter -and -not $NoVision -and $manifest.model.PSObject.Properties['mmproj'] -and $manifest.model.mmproj) {
         $mmprojPath = Join-Path $manifest.model.local_dir $manifest.model.mmproj
         if (Test-Path $mmprojPath) {
             $ServerArgs += @("--mmproj", $mmprojPath, "--no-mmproj-offload")
@@ -286,7 +339,7 @@ while ($attempt -le $maxRetries) {
                 $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/health" -UseBasicParsing -TimeoutSec 2
                 if ($resp.StatusCode -eq 200) { $ready = $true; break }
             } catch { }
-            Start-Sleep -Seconds 2
+            Start-Sleep -Milliseconds 50
         }
         if (-not $ready) { throw "Timed out waiting for /health == 200" }
 
@@ -310,16 +363,32 @@ while ($attempt -le $maxRetries) {
         Write-Host "[Audit] Tensor/Backend check: CUDA0=$hasCuda, PLE/Lazy=$hasLazy"
 
         # --- Real 64-Token MTP Acceptance Audit ---
-        $body = @{
-            prompt = "Write a concise Python function to compute Fibonacci numbers iteratively:"
-            max_tokens = 64
-            temperature = 0.0
-        } | ConvertTo-Json
-        $gen = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/v1/completions" -Method Post -ContentType "application/json" -Body $body -TimeoutSec 60
-        $metricsText = (Invoke-WebRequest -Uri "http://127.0.0.1:$Port/metrics" -UseBasicParsing).Content
-        Write-Host "[Audit] 64-token MTP test completed. Checking /metrics speculative counters..."
-        $specLines = ($metricsText -split "`n") | Where-Object { $_ -match "spec|draft|predicted_tokens_seconds" -and $_ -notmatch "^#" }
-        $specLines | ForEach-Object { Write-Host "  $_" -ForegroundColor Gray }
+        if ($AuditOnly -or -not $FastBoot) {
+            $bodyObj = @{
+                prompt = "Write a concise Python function to compute Fibonacci numbers iteratively:"
+                max_tokens = 64
+                temperature = 0.0
+            }
+            if ($useRouter) { $bodyObj["model"] = "Qwen4-35B-A3B-UD-Q3_K_XL" }
+            $body = $bodyObj | ConvertTo-Json
+            $gen = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/v1/completions" -Method Post -ContentType "application/json" -Body $body -TimeoutSec 60
+            if ($useRouter) {
+                $mDeadline = (Get-Date).AddMinutes(5)
+                while ((Get-Date) -lt $mDeadline) {
+                    try {
+                        $ml = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/models" -TimeoutSec 2
+                        $loaded = $ml.data | Where-Object { $_.id -eq "Qwen4-35B-A3B-UD-Q3_K_XL" -and $_.status.value -eq "loaded" }
+                        if ($loaded) { break }
+                    } catch { }
+                    Start-Sleep -Milliseconds 100
+                }
+            }
+            $metricsUrl = if ($useRouter) { "http://127.0.0.1:$Port/metrics?model=Qwen4-35B-A3B-UD-Q3_K_XL" } else { "http://127.0.0.1:$Port/metrics" }
+            $metricsText = try { (Invoke-WebRequest -Uri $metricsUrl -UseBasicParsing -TimeoutSec 10).Content } catch { "" }
+            Write-Host "[Audit] 64-token MTP test completed. Checking /metrics speculative counters..."
+            $specLines = ($metricsText -split "`n") | Where-Object { $_ -match "spec|draft|predicted_tokens_seconds" -and $_ -notmatch "^#" }
+            $specLines | ForEach-Object { Write-Host "  $_" -ForegroundColor Gray }
+        }
 
         if ($AuditOnly) {
             Write-Host "[AuditOnly] All startup audits passed. Shutting down cleanly..." -ForegroundColor Green
@@ -352,12 +421,15 @@ while ($attempt -le $maxRetries) {
             }
 
             $usedRamGiB = [math]::Round($m.TotalPhysGiB - $m.AvailPhysGiB, 2)
-            if ($ssdCooldown -le 0 -and $diskPct -lt 45 -and $pReads -lt 60) {
-                if ($LowRamMode -and $pInfo) {
-                    [MemStatus]::EmptyWorkingSet($pInfo.Handle) | Out-Null
-                } elseif ($TargetMaxRamGiB -gt 0 -and $usedRamGiB -gt $TargetMaxRamGiB -and $pInfo) {
-                    $targetWsGiB = [math]::Max(4.0, ($wsMiB / 1024.0) - ($usedRamGiB - $TargetMaxRamGiB) - 0.5)
-                    [MemStatus]::CapWorkingSet($proc.Id, [uint64]2147483648, [uint64]($targetWsGiB * 1GB)) | Out-Null
+            if ($m.AvailPhysGiB -lt 1.2 -and $diskPct -lt 85 -and $pInfo) {
+                $deficitGiB = [math]::Min(1.0, (1.5 - $m.AvailPhysGiB) + 0.1)
+                $targetWsGiB = [math]::Max(4.0, ($wsMiB / 1024.0) - $deficitGiB)
+                [MemStatus]::CapWorkingSet($proc.Id, [uint64]536870912, [uint64]($targetWsGiB * 1GB)) | Out-Null
+            } elseif ($LoadMode -ne "mmap" -and $ssdCooldown -le 0 -and $diskPct -lt 20 -and $pReads -lt 25) {
+                if ($TargetMaxRamGiB -gt 0 -and $usedRamGiB -gt $TargetMaxRamGiB -and $pInfo) {
+                    $stepGiB = [math]::Min(2.0, ($usedRamGiB - $TargetMaxRamGiB) + 0.25)
+                    $targetWsGiB = [math]::Max(4.0, ($wsMiB / 1024.0) - $stepGiB)
+                    [MemStatus]::CapWorkingSet($proc.Id, [uint64]536870912, [uint64]($targetWsGiB * 1GB)) | Out-Null
                 }
             }
             if ($m.AvailPhysGiB -lt 2.5) {
@@ -385,10 +457,9 @@ while ($attempt -le $maxRetries) {
 
         switch ($fClass) {
             "CUDA_OOM" {
-                if ($mNow.AvailPhysGiB -lt 4.0) { throw "CUDA_OOM recovery aborted: insufficient RAM ($($mNow.AvailPhysGiB) GiB) to offload more experts to CPU." }
-                $curMoeCache = [math]::Min($curMoeCache, 1280)
-                $curNCpuMoe = $curNCpuMoe + 1   # step 1 MoE layer (~450 MiB) to CPU instead of +4 so VRAM stays full
-                $curCtx = [math]::Min($curCtx, 16384)
+                if ($mNow.AvailPhysGiB -lt 1.5 -and $LoadMode -ne "mmap") { throw "CUDA_OOM recovery aborted: insufficient RAM ($($mNow.AvailPhysGiB) GiB) to offload more experts to CPU." }
+                $curMoeCache = [math]::Max(512, $curMoeCache - 256)
+                $curNCpuMoe = $curNCpuMoe + 1   # step 1 MoE layer to CPU on OOM
             }
             "RAM_EXHAUSTION" {
                 $useNoCachePrompt = $true
