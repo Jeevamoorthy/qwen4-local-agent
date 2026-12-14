@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 500" width="920" height="500" font-family="Segoe UI, Inter, -apple-system, BlinkMacSystemFont, sans-serif">
+  <defs>
+    <marker id="downArr" viewBox="0 0 10 10" refX="5" refY="8" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 2 L 5 9 L 9 2 z" fill="#64748b"/>
+    </marker>
+  </defs>
+
+  <!-- Clean Frame -->
+  <rect width="920" height="500" rx="16" fill="#0d1117" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Card 1: Top Model Card (Emerald Mint) -->
+  <rect x="24" y="22" width="872" height="78" rx="12" fill="#062820" stroke="#10b981" stroke-width="1.8"/>
+  <text x="460" y="54" fill="#ecfdf5" font-size="21" font-weight="700" text-anchor="middle">Your Qwen4-35B-A3B Local Model</text>
+  <text x="460" y="80" fill="#6ee7b7" font-size="13.5" text-anchor="middle">Reasoning, coding, planning, and tool decisions · 64K context · 59.58 tok/s</text>
+
+  <!-- Arrow 1 -->
+  <line x1="460" y1="100" x2="460" y2="124" stroke="#64748b" stroke-width="2" marker-end="url(#downArr)"/>
+
+  <!-- Card 2A: Graphify (Teal / Cyan) -->
+  <rect x="24" y="128" width="426" height="122" rx="12" fill="#082032" stroke="#06b6d4" stroke-width="1.6"/>
+  <text x="46" y="160" fill="#f8fafc" font-size="19" font-weight="700">Graphify</text>
+  <rect x="44" y="172" width="166" height="26" rx="13" fill="#0e7490"/>
+  <text x="127" y="189" fill="#cffafe" font-size="12.5" font-weight="700" text-anchor="middle">Architecture memory</text>
+  <text x="46" y="218" fill="#cbd5e1" font-size="12.5">Whole-project graph, subsystem relationships,</text>
+  <text x="46" y="236" fill="#94a3b8" font-size="12">communities, and dependency paths (query_graph, affected).</text>
+
+  <!-- Card 2B: Serena (Violet / Purple) -->
+  <rect x="470" y="128" width="426" height="122" rx="12" fill="#1a1033" stroke="#a855f7" stroke-width="1.6"/>
+  <text x="492" y="160" fill="#f8fafc" font-size="19" font-weight="700">Serena</text>
+  <rect x="490" y="172" width="166" height="26" rx="13" fill="#7e22ce"/>
+  <text x="573" y="189" fill="#f3e8ff" font-size="12.5" font-weight="700" text-anchor="middle">Live code intelligence</text>
+  <text x="492" y="218" fill="#cbd5e1" font-size="12.5">Definitions, references, symbol-level editing,</text>
+  <text x="492" y="236" fill="#94a3b8" font-size="12">refactoring, and semantic navigation (find_symbol).</text>
+
+  <!-- Card 3: Context Optimization + QEE v1 (Amber / Gold) -->
+  <rect x="24" y="266" width="872" height="106" rx="12" fill="#231807" stroke="#f59e0b" stroke-width="1.6"/>
+  <text x="46" y="298" fill="#f8fafc" font-size="19" font-weight="700">Context-Mode + QEE v1 + Auto-Compactor</text>
+  <rect x="44" y="310" width="234" height="26" rx="13" fill="#b45309"/>
+  <text x="161" y="327" fill="#fef3c7" font-size="12.5" font-weight="700" text-anchor="middle">Context optimization &amp; guards</text>
+  <text x="46" y="356" fill="#fde68a" font-size="12.5">75% context auto-compaction · &gt;4.5K char Serena/ctx_execute hints · tool_&lt;sha256&gt;.txt spill · loop guard</text>
+
+  <!-- Arrow 2 -->
+  <line x1="460" y1="372" x2="460" y2="396" stroke="#64748b" stroke-width="2" marker-end="url(#downArr)"/>
+
+  <!-- Card 4: Bottom Execution Card (Sky Blue) -->
+  <rect x="24" y="400" width="872" height="78" rx="12" fill="#0c1e38" stroke="#3b82f6" stroke-width="1.8"/>
+  <text x="460" y="432" fill="#eff6ff" font-size="20" font-weight="700" text-anchor="middle">llama.cpp Tool Calling / HTTP &amp; stdio MCP</text>
+  <text x="460" y="458" fill="#93c5fd" font-size="13.5" text-anchor="middle">Qwen4 receives compact, relevant code context and executes verified coding tasks</text>
+</svg>

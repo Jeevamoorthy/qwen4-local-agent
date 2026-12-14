@@ -36,39 +36,24 @@
 
 ## Architecture
 
-```mermaid
-flowchart TB
-    User(["User"]) -->|"Browser (http://127.0.0.1:8080)"| WebUI["Llama Chat WebUI + src/addon.html"]
-    User -->|"Terminal"| CLI["qwen4 cli (src/cli.rs)"]
+<div align="center">
+  <img src="assets/architecture.svg" alt="Qwen4 Forge System Architecture" width="100%" />
+</div>
 
-    WebUI -->|"HTTP / Chat / Plugins / Folder"| Proxy["qwen4 proxy (src/proxy.rs :8080)"]
-    CLI -->|"OpenAI API + Ledger"| Proxy
-    CLI -->|"stdio JSON-RPC"| MCP["qwen4 mcp (src/tools.rs)"]
+---
 
-    subgraph RustCore["Single Binary: target/release/qwen4.exe"]
-        Proxy --> KV["Deterministic Tool Spill (tool_<sha256>.txt)"]
-        Proxy --> Compact["Auto-Compactor (SQLite WAL + FTS5)"]
-        Proxy --> QEE["QEE v1 Execution & Loop Guard (src/qee.rs)"]
-        Proxy --> HttpMCP["HTTP MCP (/mcp)"]
-        Proxy --> PM["1-Step GitHub Plugin Manager"]
-        MCP --> PM
-    end
+## Intelligence & Context Stack
 
-    Proxy -->|"Upstream /v1/chat/completions"| Engine["llama-server.exe (:8079)"]
-    Sup["run_qwen4_supervisor.ps1"] -->|"Preflight, MTP Audit & Recovery"| Engine
+<div align="center">
+  <img src="assets/intelligence_stack.svg" alt="Qwen4 Forge Intelligence and Context Stack" width="100%" />
+</div>
 
-    subgraph Storage["Qwen4_Workspace/"]
-        DB[("conversations.db + qee.db (WAL + FTS5)")]
-        Plugins["plugins/<name>/bin"]
-        WS["Active Working Directory"]
-    end
-
-    Compact --> DB
-    QEE --> DB
-    PM --> Plugins
-    MCP --> WS
-    HttpMCP --> WS
-```
+| Layer | Component | What It Does |
+| :--- | :--- | :--- |
+| **Architecture Memory** | **Graphify** (`graphify-mcp`) | Whole-project dependency graph, subsystem communities, and impact paths (`query_graph`, `get_node`, `get_neighbors`, `get_community`, `affected`) cached in `qee_tool_cache` and triggered automatically by QEE on `[QEE_SEMANTIC_LOOP]`. |
+| **Live Code Intelligence** | **Serena** (`serena`) | Symbol-level navigation and editing (`find_symbol`, `find_referencing_symbols`, `get_symbols_overview`, `replace_symbol_body`, `rename_symbol`). Automatically scoped to `--project <root>` by `Qee::init()`. |
+| **Context Optimization** | **Context-Mode + Auto-Compactor + Spill** | `context-mode` (`ctx_execute`, `ctx_search`), **`>4,500` char** read hints (`[QEE_HINT]`), **`75%`** context auto-compaction (`12`-msg summarizer + SQLite `prefix_summaries`), and byte-identical `tool_<sha256>.txt` spill. |
+| **Execution & Guardrails** | **QEE v1** (`src/qee.rs`) | Multiplexes `terminal`, `serena`, `graphify`, and `context-mode` over `/mcp`; blocks repeated failing retries (`qee_failure_memory`) and edit→fail loops. |
 
 ---
 
